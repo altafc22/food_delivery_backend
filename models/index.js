@@ -180,6 +180,21 @@ const Notification = sequelize.define("notifications", {
   },
 });
 
+const RiderRejection = sequelize.define("rider_rejections", {
+  id: {
+    type: DataTypes.UUID,
+    defaultValue: DataTypes.UUIDV4,
+    primaryKey: true,
+  },
+  riderId: { type: DataTypes.UUID, field: "rider_id" },
+  orderId: { type: DataTypes.UUID, field: "order_id" },
+  createdAt: {
+    type: DataTypes.DATE,
+    field: "created_at",
+    defaultValue: DataTypes.NOW,
+  },
+});
+
 // Relationships
 User.hasMany(Address, { foreignKey: "userId" });
 Restaurant.belongsTo(User, { as: "owner", foreignKey: "ownerId" });
@@ -201,4 +216,5 @@ module.exports = {
   Cart,
   RiderLocation,
   Notification,
+  RiderRejection
 };

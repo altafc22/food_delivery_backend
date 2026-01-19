@@ -36,4 +36,28 @@ router.post("/login", async (req, res) => {
   else res.status(401).send("Invalid credentials");
 });
 
+router.post("/oauth", async (req, res) => {
+  const { provider, token, type } = req.body;
+  if (!provider || !token) return res.status(400).send("Invalid request");
+
+  let userInfo = null;
+  if (provider.toLowerCase() === "google") {
+    userInfo = await AuthService.validateGoogleToken(token);
+  } else if (provider.toLowerCase() === "facebook") {
+    userInfo = await AuthService.validateFacebookToken(token);
+  }
+
+  if (userInfo) {
+    const jwt = await AuthService.oauthLoginOrRegister(
+      userInfo.email,
+      userInfo.name,
+      provider,
+      type || "customer",
+    );
+    res.json({ token: jwt });
+  } else {
+    res.status(401).send("Invalid OAuth Token");
+  }
+});
+
 module.exports = router;

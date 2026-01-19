@@ -2,8 +2,7 @@ const express = require("express");
 const router = express.Router();
 const AddressService = require("../services/AddressService");
 const authenticate = require("../middleware/auth");
-// You need to implement GeocodingService similarly if you want /reverse-geocode
-// const GeocodingService = require('../services/GeocodingService');
+const GeocodingService = require("../services/GeocodingService");
 
 router.use(authenticate);
 
@@ -50,11 +49,14 @@ router.delete("/:id", async (req, res) => {
   else res.status(404).json({ status: 404, message: "Address not found" });
 });
 
-// Reverse Geocode (Optional, requires Google Maps setup)
 router.post("/reverse-geocode", async (req, res) => {
-  // Implementation requires @googlemaps/google-maps-services-js
-  // matching GeocodingService.kt logic
-  res.status(501).json({ message: "Not implemented in this snippet" });
+  try {
+    const { latitude, longitude } = req.body;
+    const address = await GeocodingService.reverseGeocode(latitude, longitude);
+    res.json(address);
+  } catch (e) {
+    res.status(400).json({ message: e.message });
+  }
 });
 
 module.exports = router;

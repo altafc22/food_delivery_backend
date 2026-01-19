@@ -4,14 +4,19 @@ const {
   Restaurant,
   Address,
   User,
+  RiderRejection,
+  MenuItem,
+  OrderItem,
   sequelize,
 } = require("../models");
-const { Op } = require("sequelize");
-const { v4: uuidv4 } = require("uuid");
-const notificationService = require("./NotificationService");
+const { Client } = require("@googlemaps/google-maps-services-js");
+const NotificationService = require("./NotificationService");
+const googleClient = new Client({});
+require("dotenv").config();
 
 const EARTH_RADIUS_KM = 6371.0;
 
+// Helper: Haversine Distance
 const calculateDistance = (lat1, lon1, lat2, lon2) => {
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
@@ -47,15 +52,18 @@ exports.getAvailableDeliveries = async (riderId) => {
   const riderLoc = await RiderLocation.findOne({ where: { riderId } });
   if (!riderLoc) return [];
 
-  // Find orders READY and no rider assigned
+  // Get rejected orders to exclude
+  const rejections = await RiderRejection.findAll({ where: { riderId } });
+  const rejectedIds = rejections.map((r) => r.orderId);
+
   const orders = await Order.findAll({
     where: { status: "READY", riderId: null },
-    include: [{ model: Restaurant }, { model: Address }], // Assuming Address relationship exists on Order
+    include: [{ model: Restaurant }, { model: Address }],
   });
 
   const results = [];
   for (const order of orders) {
-    // Here you would implement the check for rejected orders from the RiderRejections table
+    if (rejectedIds.includes(order.id)) continue;
 
     const dist = calculateDistance(
       riderLoc.latitude,
@@ -65,15 +73,13 @@ exports.getAvailableDeliveries = async (riderId) => {
     );
 
     if (dist <= 6371.0) {
-      // Using the constant from your file
-      // Calculate earnings logic matches your file
+      // Search Radius
       const earnings = 2.0 + dist * 0.5 + order.totalAmount * 0.05;
-
       results.push({
         orderId: order.id,
         restaurantName: order.restaurant.name,
         restaurantAddress: order.restaurant.address,
-        customerAddress: await getAddressString(order.addressId), // Helper needed
+        customerAddress: order.address ? order.address.addressLine1 : "",
         orderAmount: order.totalAmount,
         estimatedDistance: dist,
         estimatedEarning: earnings,
@@ -84,8 +90,163 @@ exports.getAvailableDeliveries = async (riderId) => {
   return results;
 };
 
-// Helper to get address string
-async function getAddressString(addressId) {
-  const addr = await Address.findByPk(addressId);
-  return addr ? addr.addressLine1 : "";
-}
+exports.acceptDeliveryRequest = async (riderId, orderId) => {
+  const order = await Order.findByPk(orderId);
+  if (!order || order.status !== "READY" || order.riderId) return false;
+
+  order.riderId = riderId;
+  order.status = "ASSIGNED";
+  order.updatedAt = new Date();
+  await order.save();
+
+  // Notify Customer
+  await NotificationService.createNotification(
+    order.userId,
+    "Delivery Update",
+    "Your order has been assigned to a rider",
+    "DELIVERY_STATUS",
+    orderId,
+  );
+
+  // Notify Restaurant
+  const restaurant = await Restaurant.findByPk(order.restaurantId);
+  await NotificationService.createNotification(
+    restaurant.ownerId,
+    "Rider Assigned",
+    "Rider assigned to order",
+    "DELIVERY_STATUS",
+    orderId,
+  );
+
+  return true;
+};
+
+exports.rejectDeliveryRequest = async (riderId, orderId) => {
+  await RiderRejection.create({ riderId, orderId });
+  return true;
+};
+
+exports.updateDeliveryStatus = async (riderId, orderId, status) => {
+  const order = await Order.findOne({ where: { id: orderId, riderId } });
+  if (!order) return false;
+
+  let dbStatus = "";
+  let message = "";
+
+  if (status === "PICKED_UP") {
+    dbStatus = "OUT_FOR_DELIVERY";
+    message = "Your order has been picked up";
+  } else if (status === "DELIVERED") {
+    dbStatus = "DELIVERED";
+    message = "Your order has been delivered";
+  } else if (status === "FAILED") {
+    dbStatus = "DELIVERY_FAILED";
+    message = "Delivery failed";
+  } else {
+    return false;
+  }
+
+  order.status = dbStatus;
+  await order.save();
+
+  await NotificationService.createNotification(
+    order.userId,
+    "Delivery Update",
+    message,
+    "DELIVERY_STATUS",
+    orderId,
+  );
+  return true;
+};
+
+exports.getActiveDeliveries = async (riderId) => {
+  // Orders assigned to rider that are NOT delivered yet
+  const orders = await Order.findAll({
+    where: {
+      riderId,
+      status: ["ASSIGNED", "OUT_FOR_DELIVERY"],
+    },
+    include: [
+      { model: Restaurant },
+      { model: Address },
+      { model: OrderItem, include: [MenuItem] },
+    ],
+    order: [["updatedAt", "DESC"]],
+  });
+
+  // Map to RiderDelivery structure
+  return orders.map((o) => ({
+    orderId: o.id,
+    status: o.status,
+    restaurant: o.restaurant,
+    customer: o.address,
+    items: o.order_items.map((i) => ({
+      id: i.id,
+      name: i.menu_item.name,
+      quantity: i.quantity,
+      price: i.menu_item.price,
+    })),
+    totalAmount: o.totalAmount,
+    estimatedEarning: 0, // Calc if needed
+    createdAt: o.createdAt,
+    updatedAt: o.updatedAt,
+  }));
+};
+
+exports.getDeliveryPath = async (riderId, orderId) => {
+  const order = await Order.findOne({
+    where: { id: orderId },
+    include: [{ model: Restaurant }, { model: Address }],
+  });
+  const riderLoc = await RiderLocation.findOne({ where: { riderId } });
+
+  if (!order || !riderLoc) throw new Error("Data missing");
+
+  const isPickedUp = order.status === "OUT_FOR_DELIVERY";
+
+  const origin = [riderLoc.latitude, riderLoc.longitude];
+  const destination = [order.address.latitude, order.address.longitude];
+  const waypoints = !isPickedUp
+    ? [[order.restaurant.latitude, order.restaurant.longitude]]
+    : [];
+
+  const response = await googleClient.directions({
+    params: {
+      origin,
+      destination,
+      waypoints,
+      mode: "driving",
+      key: process.env.GOOGLE_MAPS_KEY,
+    },
+  });
+
+  const route = response.data.routes[0];
+  return {
+    currentLocation: {
+      latitude: riderLoc.latitude,
+      longitude: riderLoc.longitude,
+      address: "Current",
+    },
+    nextStop: isPickedUp
+      ? {
+          latitude: order.address.latitude,
+          longitude: order.address.longitude,
+          address: "Customer",
+        }
+      : {
+          latitude: order.restaurant.latitude,
+          longitude: order.restaurant.longitude,
+          address: "Restaurant",
+        },
+    finalDestination: {
+      latitude: order.address.latitude,
+      longitude: order.address.longitude,
+      address: "Customer",
+    },
+    polyline: route.overview_polyline.points,
+    estimatedTime: Math.round(
+      route.legs.reduce((acc, leg) => acc + leg.duration.value, 0) / 60,
+    ),
+    deliveryPhase: isPickedUp ? "TO_CUSTOMER" : "TO_RESTAURANT",
+  };
+};

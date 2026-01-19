@@ -1,6 +1,6 @@
 const { User, Address } = require("../models");
 const jwt = require("jsonwebtoken");
-const { v4: uuidv4 } = require("uuid");
+const axios = require("axios"); // Requires: npm install axios
 
 const generateToken = (userId) => {
   return jwt.sign({ userId }, process.env.JWT_SECRET || "your_secret_key", {
@@ -16,12 +16,61 @@ exports.register = async (name, email, passwordHash, role) => {
     role,
     authProvider: "email",
   });
+  await ensureAddress(user.id);
+  return generateToken(user.id);
+};
 
-  // Check/Create default address
-  const addresses = await Address.findAll({ where: { userId: user.id } });
-  if (addresses.length === 0) {
+exports.login = async (email, passwordHash, role) => {
+  const user = await User.findOne({ where: { email, passwordHash, role } });
+  if (!user) return null;
+  return generateToken(user.id);
+};
+
+exports.getUserEmail = async (userId) => {
+  const user = await User.findByPk(userId);
+  return user ? user.email : null;
+};
+
+exports.validateGoogleToken = async (idToken) => {
+  try {
+    const res = await axios.get(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${idToken}`,
+    );
+    return res.status === 200
+      ? { email: res.data.email, name: res.data.name }
+      : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+exports.validateFacebookToken = async (accessToken) => {
+  try {
+    const res = await axios.get(
+      `https://graph.facebook.com/me?fields=id,name,email&access_token=${accessToken}`,
+    );
+    return res.status === 200
+      ? { email: res.data.email, name: res.data.name }
+      : null;
+  } catch (e) {
+    return null;
+  }
+};
+
+exports.oauthLoginOrRegister = async (email, name, provider, role) => {
+  let user = await User.findOne({ where: { email } });
+  if (!user) {
+    user = await User.create({ email, name, authProvider: provider, role });
+    await ensureAddress(user.id);
+  }
+  return generateToken(user.id);
+};
+
+async function ensureAddress(userId) {
+  const count = await Address.count({ where: { userId } });
+  if (count === 0) {
     await Address.create({
-      userId: user.id,
+      userId,
       addressLine1: "1600 Amphitheatre Parkway",
       city: "Mountain View",
       state: "CA",
@@ -31,13 +80,4 @@ exports.register = async (name, email, passwordHash, role) => {
       longitude: -122.084153,
     });
   }
-  return generateToken(user.id);
-};
-
-exports.login = async (email, passwordHash, role) => {
-  const user = await User.findOne({
-    where: { email, passwordHash, role }, // Note: In production use bcrypt compare, but sticking to logic provided
-  });
-  if (!user) return null;
-  return generateToken(user.id);
-};
+}
